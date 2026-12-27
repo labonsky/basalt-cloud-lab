@@ -23,7 +23,8 @@ REPO = "florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt"
 MODEL = ROOT / "models/DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt"
 ENGINE = "basalt-cloud-lab.service"
 SERVE = "basalt-cloud-lab-serve.service"
-TARGET = "127.0.0.1:8080"
+PORT = 18080  # Horizon already uses Tailscale port 8080.
+TARGET = f"127.0.0.1:{PORT}"
 
 
 def run(*args, **kwargs):
@@ -101,7 +102,7 @@ def listener():
     # Foreground Serve rules live under the client's session ID.
     config = json.loads(output("sudo", "tailscale", "serve", "status", "--json")) or {}
     for entry in [config, *(config.get("Foreground") or {}).values()]:
-        rule = (entry.get("TCP") or {}).get("8080")
+        rule = (entry.get("TCP") or {}).get(str(PORT))
         if rule is not None:
             return rule.get("TCPForward", "occupied")
     return None
@@ -118,7 +119,7 @@ def stop():
             break
         time.sleep(1)
     else:
-        raise SystemExit("Engine stopped but an 8080 forward remains. Inspect tailscale serve status.")
+        raise SystemExit(f"Engine stopped but a forward on port {PORT} remains. Inspect tailscale serve status.")
     print("Stopped. Model and key retained.")
 
 
@@ -129,25 +130,25 @@ def start():
     host = output("hostname", "-s")
     if active(SERVE):
         if active(ENGINE) and loaded() and listener() == TARGET:
-            print(f"Ready at http://{host}:8080 or http://{ip}:8080")
+            print(f"Ready at http://{host}:{PORT} or http://{ip}:{PORT}")
             return
         raise SystemExit("Existing service is not ready. Check logs and run stop.")
     if listener() is not None:
-        raise SystemExit("Tailscale port 8080 already in use. No changes made.")
+        raise SystemExit(f"Tailscale port {PORT} already in use. No changes made.")
     if active(ENGINE):
         raise SystemExit("Engine already running. Check logs or run stop.")
     # Avoid sending the health-check key to an existing local listener.
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            probe.bind(("127.0.0.1", 8080))
+            probe.bind(("127.0.0.1", PORT))
         except OSError as error:
             raise SystemExit(f"Cannot use {TARGET}: {error}") from error
     run("sudo", "systemd-run", "--collect", "--service-type=exec", "--unit", ENGINE,
         "--uid", str(os.getuid()), "--working-directory", APP,
         "--property=LimitMEMLOCK=infinity", BIN, "serve", MODEL,
         "--gpu", "0,1", "--gpu-mode", "split", "--ple-io", "direct",
-        "--max-context", "32768", "--host", "127.0.0.1", "--port", "8080",
+        "--max-context", "32768", "--host", "127.0.0.1", "--port", str(PORT),
         "--allowed-host", host, "--allowed-host", ip, "--api-key-file", KEY)
     try:
         print("Waiting for DeepSeek to load...", flush=True)
@@ -159,10 +160,10 @@ def start():
         # Keep Serve tied to the engine, including on crashes and host shutdown.
         run("sudo", "systemd-run", "--collect", "--service-type=exec", "--unit", SERVE,
             "--property=BindsTo=" + ENGINE, "--property=After=" + ENGINE,
-            "/usr/bin/tailscale", "serve", "--tcp=8080", "tcp://" + TARGET)
+            "/usr/bin/tailscale", "serve", f"--tcp={PORT}", "tcp://" + TARGET)
         for _ in range(15):
             if active(SERVE) and listener() == TARGET and active(ENGINE) and loaded():
-                print(f"Ready at http://{host}:8080 or http://{ip}:8080")
+                print(f"Ready at http://{host}:{PORT} or http://{ip}:{PORT}")
                 return
             time.sleep(1)
         raise SystemExit("Serve failed. Check journalctl -u " + SERVE)
