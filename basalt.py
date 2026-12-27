@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -89,7 +90,8 @@ def loaded():
     req = urllib.request.Request(f"http://{TARGET}/health",
         headers={"Authorization": "Bearer " + KEY.read_text().strip()})
     try:
-        with urllib.request.urlopen(req, timeout=4) as response:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=4) as response:
             return json.load(response).get("loaded") is True
     except (OSError, ValueError):
         return False
@@ -134,6 +136,13 @@ def start():
         raise SystemExit("Tailscale port 8080 already in use. No changes made.")
     if active(ENGINE):
         raise SystemExit("Engine already running. Check logs or run stop.")
+    # Avoid sending the health-check key to an existing local listener.
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", 8080))
+        except OSError as error:
+            raise SystemExit(f"Cannot use {TARGET}: {error}") from error
     run("sudo", "systemd-run", "--collect", "--service-type=exec", "--unit", ENGINE,
         "--uid", str(os.getuid()), "--working-directory", APP,
         "--property=LimitMEMLOCK=infinity", BIN, "serve", MODEL,
