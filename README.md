@@ -26,26 +26,6 @@ and python3 basalt.py start
 - Open the printed HTTP address on FW13. Basalt uses port `18080`. Leave [Horizon](https://github.com/labonsky/cloud-lab/blob/main/docs/01-openstack.md#open-horizon) on `8080` even while parked. For the OpenAI API append `/v1`. Tailscale encrypts the connection between devices. The console and API share a key.
 - Read the key privately on the host with `cat ~/.local/share/basalt-cloud-lab/api-key`. Paste it into the console and send a test message. Keep it out of Git and logs.
 
-## Verified results
-
-27 December 2026 · Basalt v0.11.0 · DeepSeek V4.1 Flash 1214 STQ 3.250 bpw · two RTX 5090s · one request at a time
-
-**Keep split mode, direct NVMe reads and automatic CPU workers (15 on this host).** Installation, model checksum, chat over Tailscale, shutdown and restart all passed.
-
-| Test | RAM (MT/s) | GPU mode | Conversation | JSON | Prose | Code |
-|---|---:|---|---:|---:|---:|---:|
-| GPU comparison | 3,600 | Single | 31.6 | 54.3 | 32.4 | 35.0 |
-| GPU comparison | 3,600 | Peer | 42.3 | 69.0 | 46.2 | 49.7 |
-| GPU comparison | 3,600 | Split | 50.6 | 157.0 | 54.0 | 63.2 |
-| RAM comparison | 3,600 | Split | 49.3 | 147.7 | 50.9 | 58.4 |
-| RAM comparison | 6,000 | Split | **67.5** | **197.3** | **68.1** | **76.2** |
-
-Rates are generated tokens/s. GPU rows use medians of two warm runs. The separate RAM comparison used 15 workers, one warm run at 3,600 MT/s and the median of three at 6,000 MT/s. Code scores measure speed only. Replies reached the output limit.
-
-- **Generation** rose 30–37% as measured RAM bandwidth rose from about 50 to 70 GB/s. At 6,000 MT/s, 16 workers tied 15 within measurement noise. Eight workers used 7–8% less CPU and GPU energy per token but averaged 2.3% lower throughput across the four workloads (geometric mean).
-- **Time to first token** fell from 5.5 to 5.0 s for a 16K prompt. In a separate test at 6,000 MT/s, 1,500 new tokens averaged 3.19 s across four requests. Moving an estimated 115 GB at the measured 57.7 GB/s combined PCIe rate takes at least about 2 s. The remaining delay is unexplained.
-- **Long context** reached 197K input tokens in one test at 3,600 MT/s. The model recalled a hidden fact, generated 47 tokens/s and began the follow-up in 0.4 s. The configured 1M ceiling remains untested at full length.
-
 ## Compare peer mode
 
 - Finish active requests before switching. Restart to change modes. No reinstall is needed.
@@ -69,3 +49,111 @@ python3 ~/projects/basalt-cloud-lab/basalt.py stop
 - Stop before restarting the cloud lab. This ends requests, releases the engine and closes its temporary tailnet listener. Other Serve rules stay in place.
 - The model, environment and key remain under `~/.local/share/basalt-cloud-lab`.
 - For startup failures use `sudo journalctl -u basalt-cloud-lab -u basalt-cloud-lab-serve -n 60 --no-pager`. Run stop to clean up an interrupted start.
+
+## Verified results
+
+27 December 2026 · Basalt v0.11.0 · DeepSeek V4.1 Flash 1214 STQ 3.250 bpw · Ryzen 9 9950X3D · 256 GB DDR5 · two RTX 5090s
+
+**Keep split mode, direct NVMe reads, one request, default speculation and automatic CPU placement (15 workers).** Installation, model checksum, Tailscale chat, shutdown and restart passed. The launcher needed no tuning changes.
+
+### GPU placement and memory speed
+
+Generation rates in tokens/s. Compare rows within each test. The two split baselines at 3,600 MT/s came from separate runs.
+
+| Test | RAM (MT/s) | GPU mode | Conversation | JSON | Prose | Code | First token, 16K |
+|---|---:|---|---:|---:|---:|---:|---:|
+| GPU comparison | 3,600 | Single | 31.6 | 54.3 | 32.4 | 35.0 | 7.1 s |
+| GPU comparison | 3,600 | Peer | 42.3 | 69.0 | 46.2 | 49.7 | 6.7 s |
+| GPU comparison | 3,600 | Split | 50.6 | 157.0 | 54.0 | 63.2 | 5.5 s |
+| RAM comparison | 3,600 | Split | 49.3 | 147.7 | 50.9 | 58.4 | 5.5 s |
+| RAM comparison | 6,000 | Split | **67.5** | **197.3** | **68.1** | **76.2** | **5.0 s** |
+
+- GPU comparison used two warm passes. `--gpu-share 11,9` still placed the split at layer 20. Both cards negotiated PCIe 5.0 x8 under load. Direct GPU-to-GPU access was unavailable.
+- The 15-worker RAM comparison used one warm generation pass and two latency passes at 3,600 MT/s, then three warm passes at 6,000 MT/s. Read bandwidth rose from about 50 to 70 GB/s and generation improved 30–37%. CPU power rose from 135 to 176 W. A 1,500-token follow-up improved from 4.1 to 3.9 s.
+- At 3,600 MT/s, tracing attributed 35–63% of generation time to waiting for CPU expert work. Tracing overhead was below measurement resolution. The wait share was not measured again at 6,000 MT/s.
+
+### Worker count and energy
+
+At 6,000 MT/s, 15 workers had the highest measured geometric mean across conversation, JSON, prose and code. Sixteen tied within measurement noise. Eight used 7–8% less combined CPU and GPU energy per token. Each run had three warm passes.
+
+| Workers | Mean tokens/s | Change vs 15 (reported 95% range) | CPU W | Runs |
+|---:|---:|---:|---:|---:|
+| 8 | 90.0 | −2.3% (−5.4 to +0.8%) | 133 | 1 |
+| 14 | 90.4 | −1.9% (−3.5 to −0.2%) | 172 | 1 |
+| **15** | **92.2** | Baseline | 174 | 3 |
+| 16 | 92.0 | −0.2% (−1.9 to +1.5%) | 173 | 2 |
+| 17 | 90.9 | −1.4% (−2.8 to +0.1%) | 174 | 1 |
+| 32 | 87.8 | −4.8% (−6.5 to −2.9%) | 183 | 1 |
+
+### CCD pinning
+
+The separate affinity test used shorter replies. Compare only within this test. Each CCD is an eight-core CPU chiplet. The V-Cache CCD has 96 MB of L3 and the frequency CCD has 32 MB. Rows B–E used eight workers. Rates and geometric means are in tokens/s. Energy covers CPU and GPUs.
+
+| Test | Expert workers | Host thread | Conversation | JSON | Prose | Code | Geometric mean |
+|---|---|---|---:|---:|---:|---:|---:|
+| A | 15, both CCDs | Automatic | 69.3 | 172.0 | 61.8 | 73.1 | **85.7** |
+| B | V-Cache | Automatic | 62.8 | 168.3 | 63.3 | 73.4 | 83.7 |
+| C | Frequency | Automatic | 65.1 | 171.8 | 60.5 | 71.1 | 83.3 |
+| D | V-Cache | Frequency | 64.4 | 171.7 | 61.2 | 74.3 | 84.2 |
+| E | Frequency | V-Cache | 65.1 | 171.8 | 60.0 | 74.8 | 84.2 |
+| Control | 8, both CCDs | Automatic | — | — | — | — | 83.6 |
+
+| Test | Warm passes | First token (s) | CPU W | J/token | Change vs A | Reported 95% range |
+|---|---:|---:|---:|---:|---:|---:|
+| A | 3 | 0.69 | 178 | 6.00 | Baseline | — |
+| B | 4 | 0.70 | 137 | 5.56 | −2.9% | −5.2 to −0.7% |
+| C | 4 | 0.70 | 142 | 5.69 | −3.7% | −5.7 to −1.7% |
+| D | 4 | 0.70 | 138 | **5.49** | −2.5% | −5.0 to +0.1% |
+| E | 4 | 0.70 | 143 | 5.62 | −2.3% | −4.8 to +0.3% |
+| Control | 2 | — | — | — | — | — |
+
+The change estimates and ranges come from the benchmark report. They differ from ratios of the rounded geometric means above.
+
+- **No measurable pinning advantage.** The eight-worker control fell within the pinned range. D and E tied to one decimal place. D used 8.5% less energy per token than A, with no clear lead over B.
+- **No clear V-Cache advantage.** The reported difference was +0.9% (95% range −1.0 to +2.8%). Both CCDs ran at 5.3–5.4 GHz. A separate baseline check showed 93–94% L3 misses on V-Cache and 92–93% on the other CCD. The counter froze during the main run, so no B–E miss rates are available.
+- **Host placement** changed little. In B and C the unpinned host already ran on the opposite CCD 97% of the time. Explicit separation changed throughput by +0.4% and +1.5%, within noise. GPU utilization stayed near 56% and 46%, at about 145 W and 128 W.
+- A ran first in a separate process with the host thread observed on the frequency CCD. B–E rotated in one process. Basalt returned to 15 automatic workers and passed health and Tailscale checks.
+
+### Prompt latency and context
+
+At 6,000 MT/s, each row averages two fresh and two cached requests. Transfer volumes are estimates from sampled GPU counters (roughly ±10%). Copy floors assume the measured combined PCIe rate of 57.7 GB/s.
+
+| New tokens | First token | Data to GPUs | Minimum copy time |
+|---:|---:|---:|---:|
+| 32 | 0.36 s | 10 GB | 0.2 s |
+| 128 | 1.09 s | 32 GB | 0.6 s |
+| 512 | 2.44 s | 77 GB | 1.3 s |
+| 1,500 | 3.19 s | 115 GB | 2.0 s |
+| 8,192 | 4.22 s | 159 GB | 2.8 s |
+
+- The 1,500-token transfer alone requires about 2 s at peak bandwidth. The remaining delay is unresolved. Limited overlap between copies and computation is a hypothesis.
+- With up to 21K cached tokens, 32 new tokens took 0.2–0.6 s. At 3,600 MT/s, one 197K-token prompt took 50 s to first token, recalled a hidden fact and generated 47 tokens/s. The follow-up began in 0.4 s. The full 1M ceiling remains untested.
+
+### Other comparisons
+
+Separate console benchmarks in tokens/s, one run each. Lowering the configured limit showed no consistent benefit on these short workloads.
+
+| GPU mode | Context limit | Conversation | JSON | Prose | Prefill (16K) |
+|---|---:|---:|---:|---:|---:|
+| Peer | 1M | 41.7 | 68.8 | 47.8 | 2,715 |
+| Split | 1M | 51.1 | 164.4 | 56.0 | 3,054 |
+| Split | 128K | 49.9 | 169.9 | 54.6 | 3,089 |
+
+- **Speculation.** At 3,600 MT/s, `--spec 3` cut JSON from 147.7 to 108.6 tokens/s (−26%). Conversation improved in only one of two runs.
+- **Concurrency.** Four requests at 3,600 MT/s delivered 45 tokens/s combined in one run. Two requests were not tested.
+- **Correctness.** All checked complete JSON objects passed. Code replies reached the output cap, so code rates measure speed only.
+
+<details>
+<summary>Initial 3,600 MT/s screening, one warm pass per setting</summary>
+
+Generation in tokens/s. The later repeated worker tests take precedence.
+
+| Setting | Conversation | JSON | Prose | Code | CPU W |
+|---|---:|---:|---:|---:|---:|
+| 15 workers | 49.3 | 147.7 | 50.9 | 58.4 | 135 |
+| 8 workers | 48.9 | 148.4 | 53.3 | 63.8 | 107 |
+| 24 workers | 50.3 | 146.4 | 50.2 | 60.4 | 141 |
+| 31 workers | 48.9 | 144.4 | 50.8 | 61.0 | 145 |
+| Speculation window 3 | 56.9 | 108.6 | 52.6 | 59.7 | 130 |
+
+</details>
