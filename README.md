@@ -23,7 +23,7 @@ and python3 basalt.py start
 ```
 
 - Wait for Ready. Startup checks authenticated local health and the Tailscale Serve mapping. The service survives logout and stays off after reboot.
-- Open the printed HTTP address on FW13. For the OpenAI API append `/v1`. Tailscale encrypts the connection between devices. The console and API share a key.
+- Open the printed HTTP address on FW13. Basalt uses port `18080`. Leave [Horizon](https://github.com/labonsky/cloud-lab/blob/main/docs/01-openstack.md#open-horizon) on `8080` even while parked. For the OpenAI API append `/v1`. Tailscale encrypts the connection between devices. The console and API share a key.
 - Read the key privately on the host with `cat ~/.local/share/basalt-cloud-lab/api-key`. Paste it into the console and send a test message. Keep it out of Git and logs.
 
 ## Stop
