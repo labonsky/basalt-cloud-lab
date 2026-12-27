@@ -25,6 +25,7 @@ ENGINE = "basalt-cloud-lab.service"
 SERVE = "basalt-cloud-lab-serve.service"
 PORT = 18080  # Horizon already uses Tailscale port 8080.
 TARGET = f"127.0.0.1:{PORT}"
+MAX_CONTEXT = 1_048_576
 
 
 def run(*args, **kwargs):
@@ -123,13 +124,14 @@ def stop():
     print("Stopped. Model and key retained.")
 
 
-def start():
+def start(mode="split"):
     if not all(p.is_file() for p in (MODEL, BIN, KEY)):
         raise SystemExit("Run python3 basalt.py install first.")
     ip = output("tailscale", "ip", "-4")
     host = output("hostname", "-s")
     if active(SERVE):
         if active(ENGINE) and loaded() and listener() == TARGET:
+            print("Already running. Stop and start to apply context or GPU mode changes.")
             print(f"Ready at http://{host}:{PORT} or http://{ip}:{PORT}")
             return
         raise SystemExit("Existing service is not ready. Check logs and run stop.")
@@ -147,11 +149,11 @@ def start():
     run("sudo", "systemd-run", "--collect", "--service-type=exec", "--unit", ENGINE,
         "--uid", str(os.getuid()), "--working-directory", APP,
         "--property=LimitMEMLOCK=infinity", BIN, "serve", MODEL,
-        "--gpu", "0,1", "--gpu-mode", "split", "--ple-io", "direct",
-        "--max-context", "32768", "--host", "127.0.0.1", "--port", str(PORT),
+        "--gpu", "0,1", "--gpu-mode", mode, "--ple-io", "direct",
+        "--max-context", str(MAX_CONTEXT), "--host", "127.0.0.1", "--port", str(PORT),
         "--allowed-host", host, "--allowed-host", ip, "--api-key-file", KEY)
     try:
-        print("Waiting for DeepSeek to load...", flush=True)
+        print(f"Loading DeepSeek in {mode} mode with {MAX_CONTEXT:,} tokens of context...", flush=True)
         deadline = time.monotonic() + 1800
         while not loaded():
             if not active(ENGINE) or time.monotonic() >= deadline:
@@ -176,9 +178,15 @@ if __name__ == "__main__":
     os.umask(0o077)
     if not os.getuid():
         sys.exit("Run from the regular lab account without sudo.")
-    commands = {"install": install, "start": start, "stop": stop}
-    if len(sys.argv) != 2 or sys.argv[1] not in commands:
-        sys.exit("Usage: python3 basalt.py install|start|stop")
+    commands = {
+        ("install",): install,
+        ("start",): start,
+        ("start", "--peer"): lambda: start("peer"),
+        ("stop",): stop,
+    }
+    command = commands.get(tuple(sys.argv[1:]))
+    if command is None:
+        sys.exit("Usage: python3 basalt.py install | start [--peer] | stop")
     ROOT.mkdir(parents=True, exist_ok=True)
     with (ROOT / "lock").open("w") as lock:
         try:
@@ -186,6 +194,6 @@ if __name__ == "__main__":
         except BlockingIOError:
             sys.exit("Another Basalt command is running.")
         try:
-            commands[sys.argv[1]]()
+            command()
         except subprocess.CalledProcessError as error:
             sys.exit(str(error))
