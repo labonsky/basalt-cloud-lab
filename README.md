@@ -1,32 +1,40 @@
 # basalt-cloud-lab
 
-Run [Basalt v0.11.0](https://github.com/jesdga95/basalt/releases/tag/v0.11.0) on the Debian 13 host. Both RTX 5090s share [DeepSeek V4.1 Flash 1214 STQ 3.250 bpw](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt) with direct NVMe reads and a 1M context (1,048,576 tokens shared by the prompt and reply). Split mode is the default.
+Run one model at a time with [Basalt v0.11.0](https://github.com/jesdga95/basalt/releases/tag/v0.11.0) on both RTX 5090s. Both models use a 1M context (1,048,576 tokens shared by the prompt and reply), the same API key and the same Tailscale Serve address.
+
+| Model | Install once | Start | Defaults |
+|---|---|---|---|
+| [DeepSeek V4.1 Flash 1214 STQ 3.250 bpw](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt) | `python3 basalt.py install deepseek` | `python3 basalt.py start deepseek` | Split, direct NVMe reads |
+| [Mistral 5 Nano Preview MXFP4](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | `python3 basalt.py install mistral` | `python3 basalt.py start mistral` | Tensor, INT8 KV, `--spec 4`, one slot, text only |
+
+Omitting the model selects DeepSeek. Install only the packs you want. Run `python3 basalt.py stop` before switching models or installing another pack.
 
 ## Install once
 
-- Use the regular lab account with sudo, CUDA 13 cuBLAS and connected Tailscale. Allow 380 GiB free under home.
-- [Park the cloud lab](https://github.com/labonsky/lifecycle-cloud-lab) before inference. The weights use about 217 GiB across RAM and VRAM.
-- Run in Zellij. Installation checks the engine before downloading 374.4 GiB. Repeat install to resume. A successful download passes SHA-256 verification before use.
+- Use the regular Debian 13 account with sudo, CUDA 13 cuBLAS and connected Tailscale. [Park the cloud lab](https://github.com/labonsky/lifecycle-cloud-lab) before inference.
+- Allow about 380 GiB for DeepSeek or 61 GiB for Mistral including spare space. Run in Zellij. Repeat the same install command to resume an interrupted download.
+- New downloads pass SHA-256 verification before use. The installer reuses files already in `~/.local/share/basalt-cloud-lab/models/`. If you already have the verified `Mistral-5-Nano-Preview-MXFP4.basalt` there and the engine is installed, skip installation.
 
 ```fish
 cd ~/projects
 and git clone https://github.com/labonsky/basalt-cloud-lab.git
 and cd basalt-cloud-lab
-and python3 basalt.py install
+and python3 basalt.py install mistral
 ```
 
 ## Start
 
 ```fish
 cd ~/projects/basalt-cloud-lab
-and python3 basalt.py start
+and python3 basalt.py start mistral
 ```
 
+- To switch back to an installed DeepSeek pack, finish any active requests, run `python3 basalt.py stop`, then `python3 basalt.py start deepseek`.
 - Wait for Ready. Startup checks authenticated local health and the Tailscale Serve mapping. The service survives logout and stays off after reboot.
 - Open the printed HTTP address on FW13. Basalt uses port `18080`. Leave [Horizon](https://github.com/labonsky/cloud-lab/blob/main/docs/01-openstack.md#open-horizon) on `8080` even while parked. For the OpenAI API append `/v1`. Tailscale encrypts the connection between devices. The console and API share a key.
 - Read the key privately on the host with `cat ~/.local/share/basalt-cloud-lab/api-key`. Paste it into the console and send a test message. Keep it out of Git and logs.
 
-## Compare peer mode
+## Compare DeepSeek peer mode
 
 - Finish active requests before switching. Restart to change modes. No reinstall is needed.
 - Use the same prompt in fresh chats with the same output limit for both modes. Compare time to first token and decode tokens per second. Leave direct NVMe reads enabled so the 150 GiB Engram table stays on disk.
@@ -47,7 +55,7 @@ python3 ~/projects/basalt-cloud-lab/basalt.py stop
 ```
 
 - Stop before restarting the cloud lab. This ends requests, releases the engine and closes its temporary tailnet listener. Other Serve rules stay in place.
-- The model, environment and key remain under `~/.local/share/basalt-cloud-lab`.
+- The installed packs, environment and key remain under `~/.local/share/basalt-cloud-lab`.
 - For startup failures use `sudo journalctl -u basalt-cloud-lab -u basalt-cloud-lab-serve -n 60 --no-pager`. Run stop to clean up an interrupted start.
 
 ## Verified results
@@ -164,7 +172,7 @@ Generation in tokens/s. The later repeated worker tests take precedence.
 
 27–28 December 2026 · Basalt v0.11.0 · `Mistral-5-Nano-Preview-MXFP4.basalt` (59.2 GB, SHA-256 verified) · two RTX 5090s · DDR5 at 6,000 MT/s
 
-**Use tensor for one text request, pool with one slot per GPU for aggregate throughput, and one GPU for the fastest single-prompt prefill.** These are benchmark results. The launcher still serves only DeepSeek. Mistral split mode is unavailable and tensor mode does not support images.
+**Use tensor for one text request, pool with one slot per GPU for aggregate throughput, and one GPU for the fastest single-prompt prefill.** The launcher uses tensor mode for Mistral. Pool, one GPU and peer were benchmark alternatives. Mistral split mode is unavailable and tensor mode does not support images.
 
 ### One request at a time
 
