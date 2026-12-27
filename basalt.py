@@ -1,0 +1,181 @@
+"""Manage the lab's native Basalt installation from the regular lab account."""
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+VERSION = "v0.11.0"
+RELEASE = f"basalt-{VERSION}-linux-x64"
+ROOT = Path.home() / ".local/share/basalt-cloud-lab"
+APP = ROOT / RELEASE
+BIN = APP / "bin/basalt"
+KEY = ROOT / "api-key"
+REPO = "florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt"
+MODEL = ROOT / "models/DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt"
+ENGINE = "basalt-cloud-lab.service"
+SERVE = "basalt-cloud-lab-serve.service"
+TARGET = "127.0.0.1:8080"
+
+
+def run(*args, **kwargs):
+    subprocess.run(args, check=True, **kwargs)
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def active(unit):
+    state = output("systemctl", "show", "-p", "ActiveState", "--value", unit)
+    return state not in ("inactive", "failed")
+
+
+def install():
+    if active(ENGINE) or active(SERVE):
+        raise SystemExit("Stop Basalt before installing.")
+    run("nvidia-smi", "-L")
+    run("sudo", "apt-get", "update")
+    run("sudo", "apt-get", "install", "-y", "python3-venv", "curl", "ffmpeg")
+    MODEL.parent.mkdir(parents=True, exist_ok=True)
+    uv = ROOT / "tools/bin/uv"
+    if not uv.exists():
+        run("python3", "-m", "venv", ROOT / "tools")
+        run(ROOT / "tools/bin/pip", "install", "uv")
+    if not APP.exists():
+        archive = ROOT / f"{RELEASE}.tar.gz"
+        url = f"https://github.com/jesdga95/basalt/releases/download/{VERSION}/{archive.name}"
+        run("curl", "-fL", "--retry", "3", "-o", archive, url)
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            run("tar", "-xzf", archive, "-C", temp)
+            (Path(temp) / RELEASE).rename(APP)
+        archive.unlink()
+    run(uv, "sync", "--frozen", cwd=APP)
+    run(BIN, "doctor", cwd=APP)
+    if not KEY.exists():
+        with KEY.open("x") as f:
+            f.write(secrets.token_hex(32) + "\n")
+    if not MODEL.exists():
+        # Resolve one immutable revision and verify the completed file before use.
+        info = json.loads(output("curl", "-fsSL", "--retry", "3",
+                                 f"https://huggingface.co/api/models/{REPO}?blobs=true"))
+        file = next((s for s in info["siblings"] if s["rfilename"] == MODEL.name), None)
+        if not file or "lfs" not in file:
+            raise SystemExit("Missing model or checksum in Hugging Face metadata.")
+        size = file["size"]
+        partial = MODEL.with_suffix(".basalt.part")
+        used = partial.stat().st_size if partial.exists() else 0
+        if shutil.disk_usage(ROOT).free < size - used + 5 * 2**30:
+            raise SystemExit("Insufficient space for the model plus 5 GiB spare.")
+        if used < size:
+            url = f"https://huggingface.co/{REPO}/resolve/{info['sha']}/{MODEL.name}"
+            run("curl", "-fL", "--retry", "5", "-C", "-", "-o", partial, url)
+        print("Verifying model SHA-256...", flush=True)
+        with partial.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != file["lfs"]["sha256"]:
+                raise SystemExit(f"Checksum mismatch. Move aside {partial} and retry.")
+        partial.rename(MODEL)
+    print("Installed. Run python3 basalt.py start")
+
+
+def loaded():
+    req = urllib.request.Request(f"http://{TARGET}/health",
+        headers={"Authorization": "Bearer " + KEY.read_text().strip()})
+    try:
+        with urllib.request.urlopen(req, timeout=4) as response:
+            return json.load(response).get("loaded") is True
+    except (OSError, ValueError):
+        return False
+
+
+def listener():
+    # Foreground Serve rules live under the client's session ID.
+    config = json.loads(output("sudo", "tailscale", "serve", "status", "--json")) or {}
+    for entry in [config, *(config.get("Foreground") or {}).values()]:
+        rule = (entry.get("TCP") or {}).get("8080")
+        if rule is not None:
+            return rule.get("TCPForward", "occupied")
+    return None
+
+
+def stop():
+    for unit in (SERVE, ENGINE):
+        if active(unit):
+            run("sudo", "systemctl", "stop", unit)
+    if active(ENGINE) or active(SERVE):
+        raise SystemExit("Basalt shutdown incomplete.")
+    for _ in range(10):
+        if listener() != TARGET:
+            break
+        time.sleep(1)
+    else:
+        raise SystemExit("Engine stopped but an 8080 forward remains. Inspect tailscale serve status.")
+    print("Stopped. Model and key retained.")
+
+
+def start():
+    if not all(p.is_file() for p in (MODEL, BIN, KEY)):
+        raise SystemExit("Run python3 basalt.py install first.")
+    ip = output("tailscale", "ip", "-4")
+    host = output("hostname", "-s")
+    if active(SERVE):
+        if active(ENGINE) and loaded() and listener() == TARGET:
+            print(f"Ready at http://{host}:8080 or http://{ip}:8080")
+            return
+        raise SystemExit("Existing service is not ready. Check logs and run stop.")
+    if listener() is not None:
+        raise SystemExit("Tailscale port 8080 already in use. No changes made.")
+    if active(ENGINE):
+        raise SystemExit("Engine already running. Check logs or run stop.")
+    run("sudo", "systemd-run", "--collect", "--service-type=exec", "--unit", ENGINE,
+        "--uid", str(os.getuid()), "--working-directory", APP,
+        "--property=LimitMEMLOCK=infinity", BIN, "serve", MODEL,
+        "--gpu", "0,1", "--gpu-mode", "split", "--ple-io", "direct",
+        "--max-context", "32768", "--host", "127.0.0.1", "--port", "8080",
+        "--allowed-host", host, "--allowed-host", ip, "--api-key-file", KEY)
+    try:
+        print("Waiting for DeepSeek to load...", flush=True)
+        deadline = time.monotonic() + 1800
+        while not loaded():
+            if not active(ENGINE) or time.monotonic() >= deadline:
+                raise SystemExit("Model failed to load. Check journalctl -u " + ENGINE)
+            time.sleep(5)
+        # Keep Serve tied to the engine, including on crashes and host shutdown.
+        run("sudo", "systemd-run", "--collect", "--service-type=exec", "--unit", SERVE,
+            "--property=BindsTo=" + ENGINE, "--property=After=" + ENGINE,
+            "/usr/bin/tailscale", "serve", "--tcp=8080", "tcp://" + TARGET)
+        for _ in range(15):
+            if active(SERVE) and listener() == TARGET and active(ENGINE) and loaded():
+                print(f"Ready at http://{host}:8080 or http://{ip}:8080")
+                return
+            time.sleep(1)
+        raise SystemExit("Serve failed. Check journalctl -u " + SERVE)
+    except BaseException:
+        stop()
+        raise
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if not os.getuid():
+        sys.exit("Run from the regular lab account without sudo.")
+    commands = {"install": install, "start": start, "stop": stop}
+    if len(sys.argv) != 2 or sys.argv[1] not in commands:
+        sys.exit("Usage: python3 basalt.py install|start|stop")
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with (ROOT / "lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Another Basalt command is running.")
+        try:
+            commands[sys.argv[1]]()
+        except subprocess.CalledProcessError as error:
+            sys.exit(str(error))
