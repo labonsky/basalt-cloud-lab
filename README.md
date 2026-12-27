@@ -52,6 +52,8 @@ python3 ~/projects/basalt-cloud-lab/basalt.py stop
 
 ## Verified results
 
+[DeepSeek](#gpu-placement-and-memory-speed) · [Mistral 5 Nano](#mistral-5-nano-benchmarks)
+
 27 December 2026 · Basalt v0.11.0 · DeepSeek V4.1 Flash 1214 STQ 3.250 bpw · Ryzen 9 9950X3D · 256 GB DDR5 · two RTX 5090s
 
 **Keep split mode, direct NVMe reads, one request, default speculation and automatic CPU placement (15 workers).** Installation, model checksum, Tailscale chat, shutdown and restart passed. The launcher needed no tuning changes.
@@ -157,3 +159,66 @@ Generation in tokens/s. The later repeated worker tests take precedence.
 | Speculation window 3 | 56.9 | 108.6 | 52.6 | 59.7 | 130 |
 
 </details>
+
+## Mistral 5 Nano benchmarks
+
+27–28 December 2026 · Basalt v0.11.0 · `Mistral-5-Nano-Preview-MXFP4.basalt` (59.2 GB, SHA-256 verified) · two RTX 5090s · DDR5 at 6,000 MT/s
+
+**Use tensor for one text request, pool with one slot per GPU for aggregate throughput, and one GPU for the fastest single-prompt prefill.** These are benchmark results. The launcher still serves only DeepSeek. Mistral split mode is unavailable and tensor mode does not support images.
+
+### One request at a time
+
+`basalt-bench` medians of three runs with `--kv int8 --spec 4 --seed 1 -r 3`, 15 workers, default affinity and vision off. All rates are tokens/s. The 16K and 64K fixtures contained 14,856 and 59,331 Mistral tokens. Context is the configured ceiling. No test approached 1M tokens.
+
+| GPU mode | Limit | Conversation | JSON | Prose | Prefill 16K | Prefill 64K |
+|---|---:|---:|---:|---:|---:|---:|
+| Tensor | 128K | 487 | 2,044 | 503 | 13,194 | 13,188 |
+| Tensor | 256K | 488 | 2,045 | 501 | 13,170 | 13,164 |
+| Tensor | 1M | 502 | 2,067 | 485 | 13,194 | 13,164 |
+| One GPU | 128K | 356 | 1,746 | 363 | 14,946 | 16,162 |
+| One GPU | 256K | 369 | 1,729 | 369 | 14,916 | 16,101 |
+| One GPU | 1M | 366 | 1,746 | 358 | 14,871 | 16,062 |
+| Peer | 128K | 370 | 1,285 | 334 | 14,409 | 16,083 |
+| Peer | 256K | 371 | 1,289 | 335 | 14,055 | 15,971 |
+| Peer | 1M | 376 | 1,315 | 345 | 13,089 | 15,503 |
+
+- Changing the limit had little consistent effect on these prompts. Peer 16K prefill fell 9% from 128K to 1M.
+- Draft acceptance was 46–52% for conversation, 45–55% for prose and 97–98% for repetitive JSON. JSON accepted 12–18 tokens per step, an unusually favorable workload.
+- At a 1M limit, tensor conversation and prose rates were roughly 7× the earlier DeepSeek rates at 6,000 MT/s, and JSON roughly 10×. The scripts differed. No answer-quality comparison was run.
+
+### Expert residency
+
+Startup residency counts distinct experts out of 14,848, including the drafter. CPU share measures conversation lookups. The last two columns are **full-context projections** from `--gpu-plan`. KV is per GPU for tensor and on the main GPU for peer.
+
+| Mode | Limit | GPU at start | CPU lookups | GPU when full (plan) | KV GiB (plan) |
+|---|---:|---:|---:|---:|---:|
+| Tensor | 128K | 98.1% | 0.02% | 97.3% | 0.89 |
+| Tensor | 256K | 98.1% | 0.02% | 96.2% | 1.69 |
+| Tensor | 1M | 98.0% | 0.02% | 85.6% | 6.49 |
+| One GPU | 128K | 53% | 5.4% | 51% | 1.08 |
+| One GPU | 256K | 53% | 5.5% | 49% | 1.88 |
+| One GPU | 1M | 53% | 5.6% | 39% | 6.67 |
+| Peer | 128K | 100% | 0% | 100% | 1.00 |
+| Peer | 256K | 100% | 0% | 100% | 1.80 |
+| Peer | 1M | 100% | 0.02% | ≤91% | 6.59 |
+
+- Tensor placed 7,280 experts on each GPU, except GPU 0 at 1M (7,271). No duplicates. This left 288–297 off GPU. Peer placed 9,715 on GPU 1 and 7,743, 7,482 or 5,945 on GPU 0, including duplicates. The planner projects complete peer residency through 712,704 tokens.
+- Tensor and one GPU kept about 46 GiB of expert copies pinned in RAM. Copies alone do not indicate CPU execution. No expert spill to NVMe occurred. Total RAM use was about 55 GiB for tensor, 54 for one GPU, 29–34 for peer and 104 for pool.
+- Conversation power averaged about 225/219 W for tensor, 288 W for one GPU and 303/82 W for peer. Tensor had about 5 GiB free per GPU during generation and 0.7 GiB at peak 64K prefill.
+- Tensor kept both GPUs 91–98% busy. Peer reached 95–99% on GPU 0 and 10–31% on GPU 1. At 128K, GPU 1 handled 14–39% of peer decode lookups. Transfers between GPUs went through pinned host memory. Their contribution to latency was not isolated.
+
+### Concurrent requests
+
+Separate `basalt serve` test at a 1M limit. Medians of three runs with four prompts requesting 1,000 output tokens each. Rates are **total tokens/s**, including queueing and server overhead. Compare only within this table.
+
+| Workload | Pool 1 slot/GPU | Pool 2 slots/GPU | One GPU 4 slots | Tensor 1 slot |
+|---|---:|---:|---:|---:|
+| 1 request at a time | 355 | 286 | 298 | 491 |
+| 2 at once | 635 | 361 | 355 | 496 |
+| 4 at once | 634 | 557 | 410 | 466 |
+| Prefill, 2 at once | 22,980 | 12,610 | 12,355 | 12,687 |
+| Median first token, 2 at once | 0.17 s | 0.29 s | 0.29 s | 1.02 s |
+| Median first token, 4 at once | 1.51 s | 0.44 s | 0.65 s | 1.66 s |
+
+- Pool runs a copy per GPU. With four requests, two slots per GPU cut median time to first token from 1.51 to 0.44 s while throughput fell from 634 to 557 tokens/s.
+- Adding the second slot reduced GPU expert capacity from 272 to 201 of 512 per layer per card. Two simultaneous requests often landed on the same GPU in that configuration. `--pool-spread`, FP8 KV, drafting off, vision and GPU 1 alone remain untested.
