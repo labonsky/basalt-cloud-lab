@@ -14,7 +14,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-VERSION = "v0.11.0"
+VERSION = "v0.12.0"
 RELEASE = f"basalt-{VERSION}-linux-x64"
 ROOT = Path.home() / ".local/share/basalt-cloud-lab"
 APP = ROOT / RELEASE
