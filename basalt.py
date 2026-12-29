@@ -15,6 +15,7 @@ import urllib.request
 from pathlib import Path
 
 VERSION = "v0.12.0"
+ARCHIVE_SHA256 = "c8366c300cf896b3bf5221b9a15a52dae27735c1429af51ae7b4712e5f948244"
 RELEASE = f"basalt-{VERSION}-linux-x64"
 ROOT = Path.home() / ".local/share/basalt-cloud-lab"
 APP = ROOT / RELEASE
@@ -62,6 +63,9 @@ def install(name):
         archive = ROOT / f"{RELEASE}.tar.gz"
         url = f"https://github.com/jesdga95/basalt/releases/download/{VERSION}/{archive.name}"
         run("curl", "-fL", "--retry", "3", "-o", archive, url)
+        with archive.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != ARCHIVE_SHA256:
+                raise SystemExit(f"Engine checksum mismatch for {archive}. Verify the release before retrying.")
         with tempfile.TemporaryDirectory(dir=ROOT) as temp:
             run("tar", "-xzf", archive, "-C", temp)
             (Path(temp) / RELEASE).rename(APP)
@@ -140,22 +144,25 @@ def start(name, peer=False):
     else:
         mode = "peer" if peer else "split"
         options = ("--ple-io", "direct")
-    description = f"Basalt {name} ({mode}, {MAX_CONTEXT} tokens)"
+    description = f"Basalt {VERSION} {name} ({mode}, {MAX_CONTEXT} tokens)"
     if not all(p.is_file() for p in (model, BIN, KEY)):
         raise SystemExit(f"Expected {model} and the Basalt installation. "
                          f"Run python3 basalt.py install {name} first.")
     ip = output("tailscale", "ip", "-4")
     host = output("hostname", "-s")
     if active(SERVE):
-        if active(ENGINE) and loaded() and listener() == TARGET:
-            current = output("systemctl", "show", "-p", "Description", "--value", ENGINE)
-            if current != description:
-                raise SystemExit("Another Basalt configuration is active. "
-                                 "Run python3 basalt.py stop before switching.")
-            print(f"{description} is already running.")
-            print(f"Ready at http://{host}:{PORT} or http://{ip}:{PORT}")
-            return
-        raise SystemExit("Existing service is not ready. Check logs and run stop.")
+        if not active(ENGINE):
+            raise SystemExit("Existing service is not ready. Check logs and run stop.")
+        current = output("systemctl", "show", "-p", "Description", "--value", ENGINE)
+        directory = output("systemctl", "show", "-p", "WorkingDirectory", "--value", ENGINE)
+        if current != description or directory != str(APP):
+            raise SystemExit("Another Basalt version or configuration is active. "
+                             "Run python3 basalt.py stop before switching.")
+        if not loaded() or listener() != TARGET:
+            raise SystemExit("Existing service is not ready. Check logs and run stop.")
+        print(f"{description} is already running.")
+        print(f"Ready at http://{host}:{PORT} or http://{ip}:{PORT}")
+        return
     if listener() is not None:
         raise SystemExit(f"Tailscale port {PORT} already in use. No changes made.")
     if active(ENGINE):
