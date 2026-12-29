@@ -32,6 +32,21 @@ SERVE = "basalt-cloud-lab-serve.service"
 PORT = 18080  # Horizon already uses Tailscale port 8080.
 TARGET = f"127.0.0.1:{PORT}"
 MAX_CONTEXT = 1_048_576
+LENSES = ROOT / "lenses"
+PIECRUST = ("https://huggingface.co/Piecrust/DeepSeek-V4.1-Flash-1214-Abliterated/"
+            "resolve/c0e40dc1261420661da49d8df8aac7057584ffb1/abliteration-edit.npz")
+BLASCHKE = ("https://huggingface.co/blaschkelabs/DeepSeek-V4.1-Flash-1214-Abliterated-LoRA-GGUF/"
+            "resolve/39adfd8ade1d1e7433547278027d837226694f59/DeepSeek-V4.1-Flash-1214-Abliterated-LoRA-F32.gguf")
+PIECRUST_SHA = "a872a4835681ab8e011227ac8a2c5c62e7c057c55440557fde9519c1ed91aa1d"
+BLASCHKE_SHA = "e6eeee8acd0dd48269a82102261e7ad790103bc2b97e579bdf54d5d395b5a146"
+# The Linux release omits the conversion tools. Pin them to upstream v0.12.0.
+TOOLS = "https://raw.githubusercontent.com/jesdga95/basalt/09a63c28966a905ba28752d74fd99a7ce970c961/tools/"
+CONVERTER = {
+    "edit_to_gguf.py": "6e98c5bd1a2d572279c668e354b83cc58ae68d5dc6f4af4375540b419e08d954",
+    "gguf_writer.py": "de725e401836f37f56702c3e0583185532045081f5602f00d853c882ce0e55dc",
+    "gguf_reader.py": "640f009d061dc5faf80ddd86fa90eb94b2c8058593ba69d551ce8834ddda0bd4",
+    "model_file.py": "5e65ae6c52744815827f51bfcca05fe6c309179bc7203a6002c5e0bbb65c58de",
+}
 
 
 def run(*args, **kwargs):
@@ -45,6 +60,70 @@ def output(*args):
 def active(unit):
     state = output("systemctl", "show", "-p", "ActiveState", "--value", unit)
     return state not in ("inactive", "failed")
+
+
+def check_sha(path, expected):
+    if path.is_file():
+        with path.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() == expected:
+                return
+    raise SystemExit(f"Missing file or checksum mismatch: {path}")
+
+
+def fetch(url, path, digest):
+    run("curl", "-fsSL", "--retry", "3", "--max-time", "90", "--max-filesize", "8000000", "-o", path, url)
+    check_sha(path, digest)
+
+
+def build_lenses(work, dest):
+    edit = work / "abliteration-edit.npz"
+    fetch(PIECRUST, edit, "e87d7e146be0a6ef1d380fdc4f2e86f3f0599d5d4113c7ae8de460234b549346")
+    fetch(BLASCHKE, dest / "blaschke.gguf", BLASCHKE_SHA)
+    for name, digest in CONVERTER.items():
+        fetch(TOOLS + name, work / name, digest)
+    run(APP / ".venv/bin/python", "-I", "-B", work / "edit_to_gguf.py", edit,
+        MODELS["deepseek"][1], dest / "piecrust.gguf")
+
+
+def lens_models():
+    return [
+        {"alias": "deepseek", "model": str(MODELS["deepseek"][1])},
+        {"alias": "deepseek-piecrust", "base": "deepseek", "adapter": "piecrust.gguf"},
+        {"alias": "deepseek-blaschke", "base": "deepseek", "adapter": "blaschke.gguf"},
+    ]
+
+
+def lens_config():
+    return (json.dumps({"version": 2, "models": lens_models()}, indent=2) + "\n").encode()
+
+
+def check_lenses(directory):
+    check_sha(directory / "piecrust.gguf", PIECRUST_SHA)
+    check_sha(directory / "blaschke.gguf", BLASCHKE_SHA)
+    config = directory / "models.json"
+    if not config.is_file() or config.read_bytes() != lens_config():
+        raise SystemExit(f"Missing or modified lens configuration: {config}")
+    return config
+
+
+def install_lenses():
+    if active(ENGINE) or active(SERVE):
+        raise SystemExit("Stop Basalt before installing lenses.")
+    if not BIN.is_file() or not MODELS["deepseek"][1].is_file():
+        raise SystemExit("Install DeepSeek first: python3 basalt.py install deepseek")
+    # Publish both checked adapters together. Keep an existing installation intact.
+    if LENSES.exists():
+        check_lenses(LENSES)
+    else:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            work = Path(temp)
+            dest = work / "lenses"
+            dest.mkdir()
+            build_lenses(work, dest)
+            (dest / "models.json").write_bytes(lens_config())
+            run(BIN, "config", "check", check_lenses(dest), cwd=APP)
+            dest.rename(LENSES)
+    print("Lenses verified. Run python3 basalt.py start deepseek --lenses")
 
 
 def install(name):
@@ -98,14 +177,25 @@ def install(name):
     print(f"Installed. Run python3 basalt.py start {name}")
 
 
-def loaded():
+def loaded(lenses=False):
     req = urllib.request.Request(f"http://{TARGET}/health",
         headers={"Authorization": "Bearer " + KEY.read_text().strip()})
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=4) as response:
-            return json.load(response).get("loaded") is True
-    except (OSError, ValueError):
+            if json.load(response).get("loaded") is not True:
+                return False
+        if lenses:
+            models = urllib.request.Request(f"http://{TARGET}/v1/models", headers=req.headers)
+            with opener.open(models, timeout=4) as response:
+                rows = json.load(response)["data"]
+            expected = {entry["alias"]: entry.get("base") for entry in lens_models()}
+            return (len(rows) == len(expected)
+                    and {r["id"]: r.get("parent") for r in rows} == expected
+                    and all(r["status"]["value"] == "loaded" and r["context_length"] == MAX_CONTEXT
+                            for r in rows))
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
@@ -134,8 +224,10 @@ def stop():
     print("Stopped. Model and key retained.")
 
 
-def start(name, peer=False):
+def start(name, peer=False, lenses=False):
     _, model = MODELS[name]
+    if lenses and (name != "deepseek" or peer):
+        raise SystemExit("--lenses requires DeepSeek split mode.")
     if name == "mistral":
         if peer:
             raise SystemExit("--peer is only available for DeepSeek.")
@@ -148,6 +240,12 @@ def start(name, peer=False):
     if not all(p.is_file() for p in (model, BIN, KEY)):
         raise SystemExit(f"Expected {model} and the Basalt installation. "
                          f"Run python3 basalt.py install {name} first.")
+    source = (model,)
+    if lenses:
+        if not LENSES.is_dir():
+            raise SystemExit("Run python3 basalt.py install-lenses first.")
+        source = ("--config", check_lenses(LENSES))
+        description += " with lenses"
     ip = output("tailscale", "ip", "-4")
     host = output("hostname", "-s")
     if active(SERVE):
@@ -158,7 +256,7 @@ def start(name, peer=False):
         if current != description or directory != str(APP):
             raise SystemExit("Another Basalt version or configuration is active. "
                              "Run python3 basalt.py stop before switching.")
-        if not loaded() or listener() != TARGET:
+        if not loaded(lenses) or listener() != TARGET:
             raise SystemExit("Existing service is not ready. Check logs and run stop.")
         print(f"{description} is already running.")
         print(f"Ready at http://{host}:{PORT} or http://{ip}:{PORT}")
@@ -176,14 +274,14 @@ def start(name, peer=False):
             raise SystemExit(f"Cannot use {TARGET}: {error}") from error
     run("sudo", "systemd-run", "--collect", "--service-type=exec", "--unit", ENGINE,
         "--description=" + description, "--uid", str(os.getuid()), "--working-directory", APP,
-        "--property=LimitMEMLOCK=infinity", BIN, "serve", model,
+        "--property=LimitMEMLOCK=infinity", BIN, "serve", *source,
         "--gpu", "0,1", "--gpu-mode", mode, *options,
         "--max-context", str(MAX_CONTEXT), "--host", "127.0.0.1", "--port", str(PORT),
         "--allowed-host", host, "--allowed-host", ip, "--api-key-file", KEY)
     try:
         print(f"Loading {name} in {mode} mode with {MAX_CONTEXT:,} tokens of context...", flush=True)
         deadline = time.monotonic() + 1800
-        while not loaded():
+        while not loaded(lenses):
             if not active(ENGINE) or time.monotonic() >= deadline:
                 raise SystemExit("Model failed to load. Check journalctl -u " + ENGINE)
             time.sleep(5)
@@ -192,7 +290,7 @@ def start(name, peer=False):
             "--property=BindsTo=" + ENGINE, "--property=After=" + ENGINE,
             "/usr/bin/tailscale", "serve", f"--tcp={PORT}", "tcp://" + TARGET)
         for _ in range(15):
-            if active(SERVE) and listener() == TARGET and active(ENGINE) and loaded():
+            if active(SERVE) and listener() == TARGET and active(ENGINE) and loaded(lenses):
                 print(f"Ready at http://{host}:{PORT} or http://{ip}:{PORT}")
                 return
             time.sleep(1)
@@ -211,6 +309,8 @@ def main():
                          help="model to use (default: deepseek)")
         if action == "start":
             sub.add_argument("--peer", action="store_true", help="DeepSeek peer mode")
+            sub.add_argument("--lenses", action="store_true", help="Expose stock, Piecrust and Blaschke on DeepSeek split")
+    commands.add_parser("install-lenses", help="Add optional adapters to an installed DeepSeek STQ pack")
     commands.add_parser("stop")
     args = parser.parse_args()
 
@@ -226,8 +326,10 @@ def main():
         try:
             if args.command == "install":
                 install(args.model)
+            elif args.command == "install-lenses":
+                install_lenses()
             elif args.command == "start":
-                start(args.model, args.peer)
+                start(args.model, args.peer, args.lenses)
             else:
                 stop()
         except subprocess.CalledProcessError as error:
