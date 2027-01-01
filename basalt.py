@@ -14,6 +14,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from model_archive import archive as archive_model
+
 VERSION = "v0.12.0"
 ARCHIVE_SHA256 = "c8366c300cf896b3bf5221b9a15a52dae27735c1429af51ae7b4712e5f948244"
 RELEASE = f"basalt-{VERSION}-linux-x64"
@@ -126,6 +128,15 @@ def install_lenses():
     print("Lenses verified. Run python3 basalt.py start deepseek --lenses")
 
 
+def published_pack(repo, model):
+    info = json.loads(output("curl", "-fsSL", "--retry", "3",
+                             f"https://huggingface.co/api/models/{repo}?blobs=true"))
+    file = next((s for s in info["siblings"] if s["rfilename"] == model.name), None)
+    if not file or "lfs" not in file:
+        raise SystemExit("Missing model or checksum in Hugging Face metadata.")
+    return info["sha"], file["size"], file["lfs"]["sha256"]
+
+
 def install(name):
     repo, model = MODELS[name]
     if active(ENGINE) or active(SERVE):
@@ -154,26 +165,30 @@ def install(name):
     if not KEY.exists():
         with KEY.open("x") as f:
             f.write(secrets.token_hex(32) + "\n")
+    verified = None
     if not model.exists():
         # Resolve one immutable revision and verify the completed file before use.
-        info = json.loads(output("curl", "-fsSL", "--retry", "3",
-                                 f"https://huggingface.co/api/models/{repo}?blobs=true"))
-        file = next((s for s in info["siblings"] if s["rfilename"] == model.name), None)
-        if not file or "lfs" not in file:
-            raise SystemExit("Missing model or checksum in Hugging Face metadata.")
-        size = file["size"]
+        revision, size, verified = published_pack(repo, model)
         partial = model.with_suffix(".basalt.part")
         used = partial.stat().st_size if partial.exists() else 0
         if shutil.disk_usage(ROOT).free < size - used + 5 * 2**30:
             raise SystemExit("Insufficient space for the model plus 5 GiB spare.")
         if used < size:
-            url = f"https://huggingface.co/{repo}/resolve/{info['sha']}/{model.name}"
+            url = f"https://huggingface.co/{repo}/resolve/{revision}/{model.name}"
             run("curl", "-fL", "--retry", "5", "-C", "-", "-o", partial, url)
         print("Verifying model SHA-256...", flush=True)
         with partial.open("rb") as f:
-            if hashlib.file_digest(f, "sha256").hexdigest() != file["lfs"]["sha256"]:
+            if hashlib.file_digest(f, "sha256").hexdigest() != verified:
                 raise SystemExit(f"Checksum mismatch. Move aside {partial} and retry.")
         partial.rename(model)
+    # A previous attempt may have completed the local download but missed Cold.
+    print("Checking the Cold archive receipt...", flush=True)
+    try:
+        archive_model(model.relative_to(ROOT / "models"), verified=verified,
+                      publisher_digest=lambda: published_pack(repo, model)[2])
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Cold archive incomplete for {model.name}: {error}. "
+                         "Local pack retained. Repeat the install to retry.") from error
     print(f"Installed. Run python3 basalt.py start {name}")
 
 
