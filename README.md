@@ -6,6 +6,8 @@ Install, start and stop DeepSeek V4.1 Flash or Mistral 5 Nano on the lab with Ta
 
 [Setup and model downloads](https://labonsky.com/local-ai/inference-engines/basalt#install-once)
 
+Managed downloads finish after [Cold archive verification](https://labonsky.com/infrastructure/nas#model-archive). Both installer profiles include this step. Other managed downloads use `python3 model_archive.py FILE [FILE ...]` with the complete list of verified files relative to `~/.local/share/basalt-cloud-lab/models/`, including every shard and helper. A matching local receipt skips Cold entirely. On failure, the LAB files remain available for retry. The archive never replaces existing files or propagates deletions.
+
 For upgrades, update `VERSION` and `ARCHIVE_SHA256` together from the published Linux x64 release. The launcher checks new engine archives before extraction. It reuses existing installations.
 
 ## Start
